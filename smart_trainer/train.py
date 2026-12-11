@@ -1,9 +1,11 @@
 import argparse
 import glob
+import html
 import logging
 import os
 import re
 import sys
+import tempfile
 import time
 import traceback
 from pathlib import Path
@@ -37,7 +39,7 @@ DEFAULT_MODEL_PATH = PROJECT_ROOT / "Model.bin"    # 模型输出路径（默认
 # transform.go 特征定义文件配置
 GO_LOCAL_PATH = SCRIPT_DIR / "transform.go"       # 本地transform.go路径（默认指向脚本同目录）
 # 官方源码 URL = vernesong/mihomo Alpha 分支（当前 32 特征）。脚本动态读取
-# transform.go，不把特征数量写死；PLD 魔改内核应改用 train_pld.py。
+# transform.go，不把特征数量写死。
 GO_REMOTE_URL = "https://raw.githubusercontent.com/vernesong/mihomo/Alpha/component/smart/lightgbm/transform.go"
 
 # --------------------------- 特征变换配置 ---------------------------
@@ -90,32 +92,44 @@ class GoTransformParser:
     def __init__(self, go_file_path: str):
         with open(go_file_path, 'r', encoding='utf-8') as f:
             self.content = f.read()
-        self.feature_order = self._parse_feature_order()
+        self.feature_order = self._parse_feature_order(self.content)
 
-    def _parse_feature_order(self) -> List[str]:
+    @staticmethod
+    def _parse_feature_order(content: str) -> List[str]:
+        # 只移除注释，保留字符串中的 // 等内容。
+        content = re.sub(
+            r'"(?:\\.|[^"\\])*"|`[^`]*`|//[^\n]*|/\*.*?\*/',
+            lambda m: ' ' if m[0].startswith(('//', '/*')) else m[0],
+            content, flags=re.DOTALL,
+        )
+        block = re.search(r'\bdefaultFeatureOrder\s*=\s*map\s*\[\s*int\s*\]\s*string\s*\{([^{}]*)\}', content)
+        if not block:
+            raise ValueError("未找到 defaultFeatureOrder map[int]string 特征定义")
+
         feature_dict = {}
-        pattern = re.compile(r'(\d+)\s*:\s*"([^"]+)"')
-        for match in pattern.finditer(self.content):
-            idx, name = match.groups()
-            feature_dict[int(idx)] = name
+        remaining = block[1].strip()
+        pattern = re.compile(r'(\d+)\s*:\s*(?:"([^"\\]+)"|`([^`]+)`)\s*(?:,|$)')
+        while remaining:
+            match = pattern.match(remaining)
+            if not match:
+                raise ValueError("defaultFeatureOrder 包含无法解析的特征定义")
+            idx, quoted, raw = match.groups()
+            idx, name = int(idx), quoted or raw
+            if idx in feature_dict or name in feature_dict.values():
+                raise ValueError("defaultFeatureOrder 存在重复索引或特征名")
+            feature_dict[idx] = name
+            remaining = remaining[match.end():].strip()
 
-        if not feature_dict:
-            raw_pattern = re.compile(r'(\d+)\s*:\s*`([^`]+)`')
-            for match in raw_pattern.finditer(self.content):
-                idx, name = match.groups()
-                feature_dict[int(idx)] = name
-
-        if not feature_dict:
-            raise ValueError("未找到特征定义，请检查 transform.go 是否包含 0:" + "... = \"特征名\" 的格式")
-
-        return [feature_dict[i] for i in sorted(feature_dict.keys())]
+        if not feature_dict or sorted(feature_dict) != list(range(len(feature_dict))):
+            raise ValueError("defaultFeatureOrder 索引必须从 0 开始连续")
+        return [feature_dict[i] for i in range(len(feature_dict))]
 
     def get_feature_order(self) -> List[str]:
         return self.feature_order
 
 
-def send_telegram_msg(text: str) -> None:
-    if not TG_BOT_TOKEN or not TG_CHAT_ID: return
+def send_telegram_msg(text: str) -> bool:
+    if not TG_BOT_TOKEN or not TG_CHAT_ID: return False
     url = f"https://api.telegram.org/bot{TG_BOT_TOKEN}/sendMessage"
     data = {
         "chat_id": TG_CHAT_ID,
@@ -124,9 +138,16 @@ def send_telegram_msg(text: str) -> None:
         "disable_web_page_preview": True
     }
     try:
-        requests.post(url, json=data, timeout=10)
+        response = requests.post(url, json=data, timeout=10)
+        response.raise_for_status()
+        if response.json().get('ok') is not True:
+            print("⚠️ TG 发送失败: API 未确认成功")
+            return False
+        return True
     except Exception as e:
-        print(f"⚠️ TG 发送失败: {e}")
+        # requests 异常可能携带含 Bot Token 的 URL。
+        print(f"⚠️ TG 发送失败: {type(e).__name__}")
+        return False
 
 
 def send_telegram_logs(header_msg: str) -> None:
@@ -134,7 +155,7 @@ def send_telegram_logs(header_msg: str) -> None:
         print("⚠️ Telegram 未配置，已跳过消息推送")
         return
 
-    send_telegram_msg(header_msg)
+    sent_ok = send_telegram_msg(header_msg)
 
     try:
         with open(LOG_FILENAME, "r", encoding='utf-8') as f:
@@ -160,12 +181,15 @@ def send_telegram_logs(header_msg: str) -> None:
         chunks[-1] = chunks[-1][:-50] + "... (日志过长，已截断)"
 
     for i, chunk in enumerate(chunks):
-        formatted_msg = f"<pre>{chunk}</pre>"
-        send_telegram_msg(formatted_msg)
+        formatted_msg = f"<pre>{html.escape(chunk)}</pre>"
+        sent_ok = send_telegram_msg(formatted_msg) and sent_ok
         if i < len(chunks) - 1:
             time.sleep(0.5)
 
-    print(f"📨 Telegram 日志已推送 ({len(chunks)}/{min(len(chunks), MAX_TG_CHUNKS)} 块)")
+    if sent_ok:
+        print(f"📨 Telegram API 已确认接收日志 ({len(chunks)} 块)")
+    else:
+        print("⚠️ Telegram 日志推送未全部成功")
 
 
 def setup_logging(filename: str = LOG_FILENAME) -> None:
@@ -216,13 +240,10 @@ def print_separator(title: str = None) -> None:
 def get_feature_order() -> list:
     if GO_LOCAL_PATH.exists():
         logger.info(f"📂 [本地模式] 检测到源码: {GO_LOCAL_PATH}")
-        try:
-            parser = GoTransformParser(str(GO_LOCAL_PATH))
-            feature_order = parser.get_feature_order()
-            logger.info(f"✨ 成功解析出 {len(feature_order)} 个特征")
-            return feature_order
-        except Exception as e:
-            logger.info(f"⚠️ 本地读取失败 ({e})，切换至在线模式...")
+        parser = GoTransformParser(str(GO_LOCAL_PATH))
+        feature_order = parser.get_feature_order()
+        logger.info(f"✨ 成功解析出 {len(feature_order)} 个特征")
+        return feature_order
     else:
         logger.info("ℹ️ 未检测到本地 transform.go，切换至在线模式...")
 
@@ -230,19 +251,17 @@ def get_feature_order() -> list:
     try:
         resp = requests.get(GO_REMOTE_URL, timeout=15)
         resp.raise_for_status()
+        feature_order = GoTransformParser._parse_feature_order(resp.text)
         logger.info("✅ 下载成功")
         
         GO_LOCAL_PATH.parent.mkdir(parents=True, exist_ok=True)
         with open(str(GO_LOCAL_PATH), 'w', encoding='utf-8') as f:
             f.write(resp.text)
-        
-        parser = GoTransformParser(str(GO_LOCAL_PATH))
-        feature_order = parser.get_feature_order()
         logger.info(f"✨ 成功解析出 {len(feature_order)} 个特征")
         return feature_order
     except Exception as e:
         logger.info(f"❌ [错误] 下载失败: {e}")
-        raise RuntimeError("无法获取特征定义")
+        raise RuntimeError("无法获取特征定义") from e
 
 
 def check_data_balance(df: pd.DataFrame, top_ratio_threshold: float = 0.5, min_nodes: int = 5) -> bool:
@@ -331,35 +350,22 @@ def preprocess_data(df: pd.DataFrame, feature_order: list):
     logger.info("[步骤2] 特征工程与目标构建")
     logger.info("🧹 正在执行数据清洗...")
 
-    # 初步清洗：去掉没有 weight 的空数据
-    df.dropna(subset=['weight'], inplace=True)
-    
-    # 确保 weight 列本身没有被污染成字符串
-    df['weight'] = pd.to_numeric(df['weight'], errors='coerce')
-    df.dropna(subset=['weight'], inplace=True)
-    df = df[df['weight'] > 0].copy()
-
-    logger.info("--> 正在从预处理数据中提取特征和目标...")
-    
-    original_cols = set(df.columns)
-    df = df.reindex(columns=feature_order + ['weight'], fill_value=0)
-    
-    missing_features = [f for f in feature_order if f not in original_cols]
-    if missing_features:
-        features_list = "🔹 ".join(missing_features)
-        logger.info(f"⚠️ 检测到 {len(missing_features)} 个特征在数据中不存在（可能是源码新增），已用 0 填充")
-        logger.info(f"⚠️ 缺少以下特征:🔹 {features_list}，请及时更新内核")
-
-    for col in feature_order:
+    required_columns = feature_order + ['weight']
+    missing = [col for col in required_columns if col not in df.columns]
+    if missing:
+        raise ValueError(f"CSV 缺少必需列: {', '.join(missing)}；请确认数据与 transform.go 的 Schema 一致")
+    df = df.loc[:, required_columns].copy()
+    for col in required_columns:
         df[col] = pd.to_numeric(df[col], errors='coerce')
-    
-    # 统计有多少行被污染成了 NaN
-    bad_rows_count = df.isna().any(axis=1).sum()
-    
-    # 剔除所有包含 NaN 的行
-    if bad_rows_count > 0:
-        df.dropna(inplace=True)
-        logger.info(f"🛡️ 成功拦截并剔除了 {bad_rows_count} 条包含畸形字符串的脏记录！")
+
+    valid = np.isfinite(df).fillna(False).all(axis=1) & (df['weight'] > 0)
+    bad_rows_count = (~valid).sum()
+    df = df.loc[valid]
+    if bad_rows_count:
+        logger.info(f"🛡️ 剔除了 {bad_rows_count} 条非数值、NaN、无穷值或非正 weight 记录")
+    # 至少保留两条训练样本和一条验证样本，不代表训练质量达标。
+    if len(df) < 3:
+        raise ValueError(f"有效样本不足: {len(df)} 条，至少需要 3 条进行训练/验证划分")
 
     X = df[feature_order]
     y = df['weight']
@@ -500,9 +506,6 @@ def save_model_and_config(model: lgb.Booster, std_scaler, robust_scaler, feature
     verify_feature_integrity(feature_order)
     logger.info("--> 正在保存模型及配置...")
 
-    model.save_model(str(output_path), num_iteration=model.best_iteration)
-    logger.info(f"📦 模型主体已保存到: {output_path}")
-
     order_block = "[order]\n" + "".join([f"{i}={name}\n" for i, name in enumerate(feature_order)]) + "[/order]\n"
 
     std_indices = [feature_order.index(f) for f in std_cols if f in feature_order]
@@ -519,13 +522,21 @@ def save_model_and_config(model: lgb.Booster, std_scaler, robust_scaler, feature
     untransformed_list = [f"{i}:{name}" for i, name in enumerate(feature_order) if i not in transformed_indices]
 
     final_transforms_block = (
-        "\n\nend of trees\n\n"
+        "\n\n"
         f"[transforms]\n{order_block}{definitions_block}untransformed_features={','.join(untransformed_list)}\ntransform=true\n[/transforms]\n"
     )
 
-    with open(output_path, 'a', encoding='utf-8') as f:
-        f.write(final_transforms_block)
-    logger.info("✅ 变换配置已成功附加到模型文件末尾。")
+    output_path = Path(output_path)
+    with tempfile.NamedTemporaryFile(dir=output_path.parent, prefix=f'.{output_path.name}.', suffix='.tmp', delete=False) as f:
+        temp_path = Path(f.name)
+    try:
+        model.save_model(str(temp_path), num_iteration=model.best_iteration)
+        with temp_path.open('a', encoding='utf-8', newline='\n') as f:
+            f.write(final_transforms_block)
+        os.replace(temp_path, output_path)
+    finally:
+        temp_path.unlink(missing_ok=True)
+    logger.info(f"✅ 模型及变换配置已完整保存到: {output_path}")
 
 
 def run_training():
@@ -619,7 +630,7 @@ def run_training():
         f"✅ <b>Mihomo 训练成功</b>\n"
         f"📊 数据量: <code>{len(df)}</code> 条\n"
         f"🔄 训练轮数: <code>{model.best_iteration}</code>\n"
-        f"🎯 模型: <code>{args.output}</code>"
+        f"🎯 模型: <code>{html.escape(str(args.output))}</code>"
     )
     send_telegram_logs(header)
 
@@ -634,7 +645,7 @@ if __name__ == "__main__":
         
         header = (
             f"❌ <b>Mihomo 训练失败</b>\n"
-            f"⚠️ 错误原因: <code>{str(e)}</code>"
+            f"⚠️ 错误原因: <code>{html.escape(str(e))}</code>"
         )
         send_telegram_logs(header)
         sys.exit(1)

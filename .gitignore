@@ -5,9 +5,8 @@ __pycache__/
 # Ignore data and model files
 data/
 Model.bin
-PriorModel.bin
-smart_samples*.db
-smart_samples*.sqlite
+Model.bin.sha256
+
 cache/
 mihomo-Alpha/
 transform.go
@@ -19,6 +18,7 @@ train_flexible.py
 # Ignore local files
 .vscode/
 venv/
+.venv/
 *.csv
 *.log
 *.sqlite3

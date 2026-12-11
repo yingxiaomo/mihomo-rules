@@ -1,0 +1,30 @@
+name: Regression Checks
+
+on:
+  push:
+    paths:
+      - 'smart_trainer/**'
+      - 'tests/**'
+      - '.github/workflows/**'
+  pull_request:
+    paths:
+      - 'smart_trainer/**'
+      - 'tests/**'
+      - '.github/workflows/**'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - run: python -m pip install -r smart_trainer/requirements.txt
+      - run: sudo apt-get update && sudo apt-get install -y rclone
+      - run: for script in smart_trainer/*.sh; do sh -n "$script"; done
+      - run: python -B -m unittest discover -s tests -v

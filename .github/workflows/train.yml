@@ -1,25 +1,15 @@
 name: Train and Deploy Smart Model
 
-# ⚠️ 默认仅支持【手动触发】（GitHub Actions 页面点 Run workflow）。
-# 本仓库的主训练数据来自魔改内核（PLD 30 特征、Reward EMA 标签），与官方
-# 当前 32 特征 weight schema 不同；保留此工作流给官方 Smart 权重链路
-# 用户参考。若你的内核与 train.py schema 匹配，想改回自动触发，取消下方注释：
-#
-#   push:
-#     branches:
-#       - main
-#     paths:
-#       - 'smart_trainer/**'
-#       - '.github/workflows/train.yml'
-#   schedule:
-#     # 每周一早上 6:30 (中国时间, UTC+8) = 每周日 22:30 UTC
-#     - cron: '30 22 * * 0'
+# 保持手动触发；使用官方 Smart 的 smart_weight_data CSV 和 weight 标签。
 on:
   workflow_dispatch:
 
 permissions:
   contents: write
-  id-token: write
+
+concurrency:
+  group: smart-model
+  cancel-in-progress: false
 
 jobs:
   train_and_deploy:
@@ -28,12 +18,10 @@ jobs:
       RCLONE_CONFIG_B64: ${{ secrets.RCLONE_CONFIG_B64 }}
       REMOTE: ${{ secrets.REMOTE }}
       LATEST_TAG: smart-model
-      
+
     steps:
       - name: Checkout repository
         uses: actions/checkout@v6
-        with:
-          fetch-depth: 0 
 
       - name: Set up Python 3.12
         uses: actions/setup-python@v6
@@ -41,61 +29,55 @@ jobs:
           python-version: '3.12'
 
       - name: Install Python dependencies
-        run: |
-          python -m pip install --upgrade pip
-          pip install -r smart_trainer/requirements.txt
-
-      - name: Set up rclone config
-        run: |
-          echo "$RCLONE_CONFIG_B64" | base64 -d > rclone.conf
+        run: python -m pip install -r smart_trainer/requirements.txt
 
       - name: Install rclone
         run: sudo apt-get update && sudo apt-get install -y rclone
 
-      - name: Pull CSV from Google Drive
-        run: |
-          rclone copy "$REMOTE" ./ --config rclone.conf --transfers=4 --checkers=8 --log-level=INFO
+      - name: Run regression tests
+        run: python -B -m unittest discover -s tests -v
 
-      - name: Check for CSV data files
+      - name: Set up rclone config
         run: |
-          if ! ls *.csv &> /dev/null; then
-            echo "::error::No CSV data files found in the root directory. Cannot proceed with training."
+          test -n "$RCLONE_CONFIG_B64" && test -n "$REMOTE"
+          umask 077
+          printf '%s' "$RCLONE_CONFIG_B64" | base64 -d > "$RUNNER_TEMP/rclone.conf"
+          test -s "$RUNNER_TEMP/rclone.conf"
+
+      - name: Pull official CSV data
+        run: |
+          rclone copy "$REMOTE" smart_trainer/data --include 'smart_weight_data*.csv' \
+            --config "$RUNNER_TEMP/rclone.conf" --transfers=4 --checkers=8 --log-level=INFO
+          if ! compgen -G 'smart_trainer/data/smart_weight_data*.csv' > /dev/null; then
+            echo '::error::No official Smart CSV data files found.'
             exit 1
           fi
 
       - name: Run training script
-        id: training
         env:
           TG_BOT_TOKEN: ${{ secrets.TG_BOT_TOKEN }}
           TG_CHAT_ID: ${{ secrets.TG_CHAT_ID }}
         run: |
-          set -o pipefail
-          python smart_trainer/train.py --data_dir .
+          python smart_trainer/train.py
+          sha256sum -t Model.bin > Model.bin.sha256
 
       - name: Upload model artifact
-        if: success() 
         uses: actions/upload-artifact@v6
         with:
           name: model-artifact
-          path: Model.bin
+          path: |
+            Model.bin
+            Model.bin.sha256
+          if-no-files-found: error
 
       - name: Publish Smart Model
-        if: success()
         env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          RELEASE_NOTES="✨ 模型自动训练完成。<br><br>📅 时间: $(date -u '+%Y-%m-%d %H:%M:%S UTC')<br>🔗 Commit: ${{ github.sha }}<br>🆔 Run ID: ${{ github.run_id }}"
-          # GitHub 无法修改已有 release 的发布时间，因此每次运行都删除旧 release+tag 再重建，让发布时间和 tag 保持最新
-          gh release delete "$LATEST_TAG" --yes --cleanup-tag 2>/dev/null || true
-          gh release create "$LATEST_TAG" \
-            --title "Smart Model" \
-            --notes "$RELEASE_NOTES" \
-            --target main \
-            --latest
-          gh release upload "$LATEST_TAG" Model.bin --clobber
+          sh smart_trainer/publish_model.sh
 
       - name: Cleanup
         if: always()
         run: |
-          if [ -f "rclone.conf" ]; then rm rclone.conf; fi
-          rm -f *.csv smart_trainer/training.log
+          rm -f "$RUNNER_TEMP/rclone.conf" smart_trainer/training.log
+          rm -rf smart_trainer/data

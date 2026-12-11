@@ -1,56 +1,56 @@
 #!/bin/sh
-# =============================================================================
-# upcsv.sh — 官方 Smart 训练数据上传（原版 Smart 训练线）
-#
-# 上传内核 collectdata 产生的 smart_weight_data.csv 到
-# gdrive:smart_data/official/（rclone 配置见 /root/.config/rclone/rclone.conf），
-# 附 15 天保留期清理（本地+云端），TG 通知（硬编码默认凭据，可被环境变量覆盖）。
-#
-# 用法：crontab 定时或手动执行。重构版（原脚本无存档，按行为文档重建）。
-# =============================================================================
-set -e
+# 上传官方 Smart CSV 的稳定快照；内容校验成功后仅清理过期的官方 CSV。
+set -eu
 
 CSV_FILE="${CSV_FILE:-/etc/nikki/run/smart_weight_data.csv}"
-REMOTE_DIR="gdrive:smart_data/official"
+REMOTE_DIR="${REMOTE_DIR:-gdrive:smart_data/official}"
+RCLONE_BIN="${RCLONE_BIN:-rclone}"
+RCONF="${RCONF:-/root/.config/rclone/rclone.conf}"
 RETENTION_DAYS=15
-TG_TOKEN="${TG_TOKEN:-1885281278:AAE0FqQqyj_flhNxFA-0jqv7Zp_VaCt4ytM}"
-TG_CHAT_ID="${TG_CHAT_ID:-1442416543}"
-PROXY="http://127.0.0.1:7890"
+PROXY="${PROXY-http://127.0.0.1:7890}"
+TG_BOT_TOKEN="${TG_BOT_TOKEN:-}"
+TG_CHAT_ID="${TG_CHAT_ID:-}"
 
 send_telegram() {
-    [ -z "$TG_TOKEN" ] || [ -z "$TG_CHAT_ID" ] && return 0
-    curl -s -X POST "https://api.telegram.org/bot${TG_TOKEN}/sendMessage" \
+    [ -n "$TG_BOT_TOKEN" ] && [ -n "$TG_CHAT_ID" ] || return 0
+    curl -fsS --proxy "$PROXY" -X POST "https://api.telegram.org/bot${TG_BOT_TOKEN}/sendMessage" \
         -d "chat_id=${TG_CHAT_ID}" -d "parse_mode=HTML" \
         --data-urlencode "text=$1" --connect-timeout 5 --max-time 15 \
-        --retry 2 --retry-delay 2 >/dev/null 2>&1 || true
+        >/dev/null 2>&1 || echo "[upcsv] Telegram 通知失败" >&2
 }
 
-if [ ! -f "$CSV_FILE" ]; then
-    echo "[upcsv] $CSV_FILE 不存在，跳过"
-    exit 0
-fi
-
-SIZE=$(wc -c < "$CSV_FILE")
-echo "[upcsv] 上传 $CSV_FILE ($SIZE 字节) -> $REMOTE_DIR/"
-rclone copy "$CSV_FILE" "$REMOTE_DIR/" --header "Referer:" >/dev/null 2>&1 || {
-    echo "[upcsv] 上传失败"
-    send_telegram "❌ <b>[upcsv] 官方 Smart CSV 上传失败</b>"
+fail() {
+    echo "[upcsv] $1；本地源文件未修改" >&2
+    send_telegram "❌ <b>[upcsv] $1；本地源文件未修改</b>"
     exit 1
 }
 
-# 远端校验
-REMOTE_SIZE=$(rclone ls "$REMOTE_DIR" --include "$(basename "$CSV_FILE")" 2>/dev/null | awk '{print $1}')
-if [ "$REMOTE_SIZE" != "$SIZE" ]; then
-    echo "[upcsv] 远端校验失败（本地 $SIZE / 远端 ${REMOTE_SIZE:-0}）"
-    send_telegram "❌ <b>[upcsv] 官方 Smart CSV 远端校验失败</b>"
-    exit 1
-fi
+[ -f "$CSV_FILE" ] || fail "训练数据文件不存在"
+command -v "$RCLONE_BIN" >/dev/null 2>&1 || fail "缺少 rclone"
+[ -f "$RCONF" ] || fail "rclone 配置文件不存在"
+case "$(basename "$CSV_FILE")" in smart_weight_data*.csv) ;; *) fail "只支持官方 smart_weight_data CSV" ;; esac
+umask 077
+WORK=$(mktemp -d "${TMPDIR:-/tmp}/smart-upload.XXXXXX")
+trap 'rm -rf "$WORK"' EXIT
+trap 'exit 1' HUP INT TERM
+NAME=$(basename "$CSV_FILE")
+BEFORE_SIZE=$(wc -c < "$CSV_FILE")
+cp "$CSV_FILE" "$WORK/$NAME"
+AFTER_SIZE=$(wc -c < "$CSV_FILE")
+SIZE=$(wc -c < "$WORK/$NAME")
+[ "$BEFORE_SIZE" -eq "$AFTER_SIZE" ] && [ "$SIZE" -eq "$BEFORE_SIZE" ] || fail "复制期间发生写入，请下次再上传"
+[ "$(tail -c 1 "$WORK/$NAME" | wc -l)" -eq 1 ] || fail "CSV 最后一行尚未写完"
+HEADER=$(head -n 1 "$WORK/$NAME" | tr -d '\r')
+case ",$HEADER," in *,weight,*|*,\"weight\",*) ;; *) fail "CSV 缺少 weight 列" ;; esac
+[ -n "$(sed -n '2p' "$WORK/$NAME")" ] || fail "CSV 没有训练样本"
 
-# 保留期清理：云端删 15 天前
-rclone delete "$REMOTE_DIR/" --min-age "${RETENTION_DAYS}d" >/dev/null 2>&1 || true
+"$RCLONE_BIN" copyto "$WORK/$NAME" "$REMOTE_DIR/$NAME" --ignore-times \
+    --retries 1 --low-level-retries 1 --config "$RCONF" --log-level ERROR || fail "上传失败"
+"$RCLONE_BIN" check "$WORK" "$REMOTE_DIR" --one-way --download --include "$NAME" \
+    --retries 1 --low-level-retries 1 --config "$RCONF" --log-level ERROR || fail "远端内容校验失败"
+"$RCLONE_BIN" delete "$REMOTE_DIR" --min-age "${RETENTION_DAYS}d" \
+    --include 'smart_weight_data*.csv' --config "$RCONF" --log-level ERROR \
+    || echo "[upcsv] 上传已验证，但过期 CSV 清理失败" >&2
 
-MSG="✅ <b>[upcsv] 官方 Smart CSV 已上传</b>
-📦 $(basename "$CSV_FILE") ($SIZE 字节)
-☁️ $REMOTE_DIR/"
-echo "[upcsv] 完成"
-send_telegram "$MSG"
+echo "[upcsv] 官方 CSV 已上传并通过内容校验；本地源文件保留"
+send_telegram "✅ <b>[upcsv] 官方 Smart CSV 已上传并校验</b>"
