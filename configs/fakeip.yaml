@@ -28,7 +28,7 @@ proxy-providers:
 #      additional-prefix: ""                                       # 自定义节点名字前缀
 #      additional-suffix: ""                                       # 自定义节点名字后缀
 #      skip-cert-verify: false                                     # 是否跳过节点的证书验证，默认为 false
-      udp: false                                                   # 本模板关闭订阅节点的 UDP 转发；不是关闭全局 UDP
+
       # REALITY 可选覆写：只作用于已有 public-key 的 VLESS REALITY 节点，不会修改 public-key、short-id 或 udp。
       # 第一条仅补齐缺失/禁用的 client-fingerprint；第二条仅在服务端明确兼容 X25519-MLKEM768 时启用。
       # Xray-core v26.7.11+ 还有官方文档标明的主动不兼容，此选项不能解决；混合服务端请按节点名继续收窄条件。
